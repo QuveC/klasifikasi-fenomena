@@ -1,0 +1,8 @@
+@"
+*.zip
+Task-2/
+data_local/
+work_local/
+*.joblib
+TECHMEET DATAVIDIA - ARKAV 11.0 (1) (1).pdf
+"@ | Out-File -FilePath .gitignore -Encoding utf8

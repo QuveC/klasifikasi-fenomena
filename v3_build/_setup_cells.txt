@@ -1,0 +1,148 @@
+#%% code[colab]
+# ===================== SETUP KHUSUS GOOGLE COLAB =====================
+# Runtime -> Change runtime type -> T4 GPU. Lalu Runtime -> Run all.
+PLATFORM = 'colab'
+MODE = 'train'          # 'train' = latih + prediksi | 'infer' = muat artefak tersimpan, tanpa training ulang
+FAST = False            # True = uji cepat 300 pasang (tidak menulis submission.csv)
+
+import os, subprocess, sys, shutil, zipfile
+from pathlib import Path
+from google.colab import drive
+drive.mount('/content/drive')
+
+# Path sesuai struktur Google Drive: Drive Saya / arkavidia / task 2 / Task-2 / {Fenomena/, sample_submission.csv}
+# (zip task-2-datavidia-11-0.zip di folder yang sama juga didukung, tapi tidak wajib)
+DRIVE_DIR = Path('/content/drive/MyDrive/arkavidia/task 2')
+ZIP_PATH = DRIVE_DIR / 'task-2-datavidia-11-0.zip'
+LOCAL_DATA = Path('/content/data')
+WORK = DRIVE_DIR / 'work_v3'                  # checkpoint + artefak disimpan di Drive (aman bila sesi putus)
+WEIGHTS_DIR = DRIVE_DIR / 'weights'           # opsional: bobot offline (dinov2_vitl14/, dinov3_vitl16_sat/)
+WORK.mkdir(parents=True, exist_ok=True)
+
+
+def _prepare_data() -> Path:
+    """Unzip dataset ke disk lokal Colab (jauh lebih cepat daripada membaca 6.360 file dari Drive)."""
+    target = LOCAL_DATA / 'Task-2'
+    if (target / 'sample_submission.csv').exists() and (target / 'Fenomena').is_dir():
+        return target
+    if ZIP_PATH.exists():
+        LOCAL_DATA.mkdir(parents=True, exist_ok=True)
+        local_zip = Path('/content/task2.zip')
+        if not local_zip.exists():
+            print('menyalin zip dari Drive ...', flush=True)
+            shutil.copy(ZIP_PATH, local_zip)
+        print('unzip ...', flush=True)
+        with zipfile.ZipFile(local_zip) as z:
+            z.extractall(LOCAL_DATA)
+        local_zip.unlink()
+        for p in LOCAL_DATA.rglob('sample_submission.csv'):
+            if (p.parent / 'Fenomena').is_dir():
+                return p.parent
+    # Folder Task-2 di Drive (tanpa zip): salin paralel ke disk lokal Colab, sekali saja
+    src = None
+    for p in sorted((DRIVE_DIR / 'Task-2').rglob('sample_submission.csv')) if (DRIVE_DIR / 'Task-2').exists() else []:
+        if (p.parent / 'Fenomena').is_dir():
+            src = p.parent
+            break
+    if src is None:
+        raise FileNotFoundError(f'Dataset tidak ditemukan di {ZIP_PATH} maupun {DRIVE_DIR / "Task-2"}')
+    from concurrent.futures import ThreadPoolExecutor
+    ids = [l.split(',')[0] for l in (src / 'sample_submission.csv').read_text().splitlines()[1:] if l.strip()]
+    (target / 'Fenomena').mkdir(parents=True, exist_ok=True)
+    shutil.copy(src / 'sample_submission.csv', target / 'sample_submission.csv.tmp')
+
+    def _cp(i):
+        d = target / 'Fenomena' / i
+        d.mkdir(exist_ok=True)
+        for w in ('pre.jpg', 'post.jpg'):
+            if not (d / w).exists() or (d / w).stat().st_size == 0:
+                for attempt in range(5):
+                    try:
+                        shutil.copy(src / 'Fenomena' / i / w, d / (w + '.tmp'))
+                        os.replace(d / (w + '.tmp'), d / w)
+                        break
+                    except OSError:
+                        if attempt == 4:
+                            raise
+        return i
+
+    print(f'menyalin {len(ids)} pasangan dari Drive ke {target} (sekali saja, ±5-15 menit) ...', flush=True)
+    with ThreadPoolExecutor(32) as ex:
+        for n, _ in enumerate(ex.map(_cp, ids), 1):
+            if n % 500 == 0 or n == len(ids):
+                print(f'  {n}/{len(ids)}', flush=True)
+    os.replace(target / 'sample_submission.csv.tmp', target / 'sample_submission.csv')
+    return target
+
+
+DATA_ROOT = _prepare_data()
+ART = WORK / ('artifacts_fast' if FAST else 'artifacts')     # artefak model (dibaca ulang di mode infer)
+CACHE = WORK / ('cache_fast' if FAST else 'cache')           # cache fitur per chunk
+OUT_DIR = WORK
+ALLOW_DOWNLOAD = True
+subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', 'timm>=1.0.20'], check=False)
+print('DATA_ROOT =', DATA_ROOT)
+#%% code[kaggle]
+# ===================== SETUP KHUSUS KAGGLE =====================
+# Accelerator: GPU T4 x2 (atau P100). Add Data -> Competition Data. Internet ON (untuk unduh bobot publik)
+# atau lampirkan Dataset bobot offline (folder dinov2_vitl14/ dan dinov3_vitl16_sat/).
+PLATFORM = 'kaggle'
+MODE = 'train'          # 'train' | 'infer' (infer: lampirkan Dataset berisi artifacts/ hasil train)
+FAST = False
+
+import os, subprocess, sys, shutil
+from pathlib import Path
+
+INPUT_ROOT = Path('/kaggle/input')
+
+
+def _find(marker: str, root: Path = INPUT_ROOT, max_depth: int = 6):
+    base = len(root.parts)
+    for dirpath, dirnames, filenames in os.walk(root):
+        p = Path(dirpath)
+        if p.name == 'Fenomena' or len(p.parts) - base >= max_depth:
+            dirnames[:] = []
+        dirnames.sort()
+        if (p / marker).exists():
+            return p
+    return None
+
+
+DATA_ROOT = None
+for _p in sorted(INPUT_ROOT.rglob('sample_submission.csv')) if INPUT_ROOT.exists() else []:
+    if (_p.parent / 'Fenomena').is_dir():
+        DATA_ROOT = _p.parent
+        break
+assert DATA_ROOT is not None, 'Tambahkan Competition Data (folder berisi Fenomena/ + sample_submission.csv).'
+WORK = Path('/kaggle/working')
+WEIGHTS_DIR = INPUT_ROOT                       # bobot offline dicari otomatis di bawah /kaggle/input
+ART = WORK / ('artifacts_fast' if FAST else 'artifacts')
+CACHE = Path('/tmp/fenomena_v3_cache_fast' if FAST else '/tmp/fenomena_v3_cache')
+OUT_DIR = WORK
+if MODE == 'infer':                            # artefak hasil train dilampirkan sebagai Dataset
+    _a = _find('fenomena_v3_model.joblib')
+    assert _a is not None, 'Mode infer: lampirkan Dataset berisi fenomena_v3_model.joblib'
+    ART = _a
+try:
+    import socket
+    socket.create_connection(('huggingface.co', 443), timeout=3).close()
+    ALLOW_DOWNLOAD = True
+    subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', 'timm>=1.0.20'], check=False)
+except OSError:
+    ALLOW_DOWNLOAD = False
+print('DATA_ROOT =', DATA_ROOT, '| internet =', ALLOW_DOWNLOAD)
+#%% code[local]
+# ===================== SETUP LOKAL (uji pengembangan) =====================
+PLATFORM = 'local'
+import os, sys
+from pathlib import Path
+MODE = os.environ.get('FEN_MODE', 'train')
+FAST = os.environ.get('FEN_FAST', '0') == '1'
+DATA_ROOT = Path(os.environ['FEN_DATA'])
+WORK = Path(os.environ['FEN_WORK'])
+WORK.mkdir(parents=True, exist_ok=True)
+WEIGHTS_DIR = WORK / 'weights'
+ART = WORK / ('artifacts_fast' if FAST else 'artifacts')
+CACHE = WORK / ('cache_fast' if FAST else 'cache')
+OUT_DIR = WORK
+ALLOW_DOWNLOAD = True
